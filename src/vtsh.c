@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+
 #include "vtsh.h"
 
 #include <errno.h>
@@ -108,6 +109,13 @@ static bool redirect_fd(int source, int target) {
 }
 
 static int child_main(void *data) {
+  struct sigaction action = {.sa_handler = SIG_DFL};
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, NULL) < 0) {
+    perror("vtsh: sigaction");
+    return 125;
+  }
+
   const struct child_command *command = data;
   if (command->next_read >= 0)
     close(command->next_read);
@@ -158,7 +166,7 @@ static pid_t spawn(struct child_command *command) {
   return child;
 }
 
-static int wait_for_child(pid_t child) {
+static int wait_for_child(pid_t child, bool *interrupted) {
   int status;
   while (waitpid(child, &status, 0) < 0) {
     if (errno == EINTR)
@@ -166,7 +174,12 @@ static int wait_for_child(pid_t child) {
     perror("vtsh: waitpid");
     return 125;
   }
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  int signal_number = WTERMSIG(status);
+  if (signal_number == SIGINT)
+    *interrupted = true;
+  return 128 + signal_number;
 }
 
 static int run_pipeline(char **words, size_t count, rlim_t file_limit,
@@ -219,9 +232,12 @@ static int run_pipeline(char **words, size_t count, rlim_t file_limit,
       kill(children[i], SIGKILL);
 
   int status = 125;
+  bool interrupted = false;
   for (size_t i = 0; i < launched; ++i)
-    status = wait_for_child(children[i]);
+    status = wait_for_child(children[i], &interrupted);
   free(children);
+  if (interrupted && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))
+    fputc('\n', stdout);
   return launched == stages ? status : 125;
 }
 
@@ -245,6 +261,13 @@ int vtsh_run(int argc, char **argv) {
   rlim_t file_limit = RLIM_INFINITY;
   if (!parse_options(argc, argv, &file_limit))
     return 2;
+
+  struct sigaction action = {.sa_handler = SIG_IGN};
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, NULL) < 0) {
+    perror("vtsh: sigaction");
+    return 1;
+  }
 
   char *line = NULL;
   size_t capacity = 0;
